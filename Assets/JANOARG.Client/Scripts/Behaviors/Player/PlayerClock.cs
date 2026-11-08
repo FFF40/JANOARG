@@ -124,46 +124,64 @@ namespace JANOARG.Client.Behaviors.Player
         public const double MaxBackwardJump = 0.25;
 
         /// <summary>
-        ///     How far the draw clock may separate from the audio clock before it is treated as a seek or a
-        ///     restart rather than the audio clock's normal buffer-sized staircase. Comfortably wider than one
-        ///     DSP buffer, narrow enough that a real seek is caught the frame it lands.
+        ///     How far the draw clock may separate from a <em>fresh</em> audio reading before that reading is
+        ///     treated as a seek or a restart rather than the audio clock's normal buffer-sized staircase.
+        ///     Only consulted when the audio clock actually delivers news, so it is not a bound on how far the
+        ///     free-running draw clock may lead a stale reading.
         /// </summary>
         public const double MaxVisualDrift = 0.15;
 
         /// <summary>
-        ///     Fraction of the remaining error bled off per second. Small enough to be invisible against the
-        ///     per-buffer sawtooth, large enough that a sub-threshold offset (a frame-step seek, for instance)
-        ///     does not persist.
+        ///     Fraction of the remaining error bled off each time the audio clock delivers a new reading.
+        ///     Applied once per mixer callback rather than once per frame, so this is a per-buffer gain.
         /// </summary>
-        public const double DriftCorrectionRate = 2;
+        public const double DriftCorrectionPerReading = 0.5;
 
         /// <summary>
-        ///     Advances the draw clock by real elapsed time every frame, then bleeds off a fraction of its
-        ///     separation from the audio clock. A jump wider than <see cref="MaxVisualDrift" /> snaps instead,
-        ///     so a seek or a restart stays sample-accurate.
+        ///     Advances the draw clock by real elapsed time every frame, and re-anchors it to the audio clock
+        ///     only on frames where the audio clock actually delivered a new reading. A jump wider than
+        ///     <see cref="MaxVisualDrift" /> snaps instead, so a seek or a restart stays sample-accurate.
         /// </summary>
         /// <remarks>
-        ///     The draw clock deliberately does not snap to the audio clock whenever the latter delivers a new
-        ///     reading: the audio clock only moves once per mixer callback (a 1024-sample buffer is roughly
-        ///     43–47 Hz), so snapping to it makes the visuals advance for a couple of frames and then stall
-        ///     until the next callback. Rendering still runs at the target rate, which is why the frame
-        ///     counter can read 120 while the motion appears to step at the buffer rate.
+        ///     <para>
+        ///         The draw clock deliberately does not snap to the audio clock every frame: the audio clock
+        ///         only moves once per mixer callback (a 1024-sample buffer is roughly 43–47 Hz), so snapping
+        ///         to it makes the visuals advance for a couple of frames and then stall until the next
+        ///         callback. Rendering still runs at the target rate, which is why the frame counter can read
+        ///         120 while the motion appears to step at the buffer rate.
+        ///     </para>
+        ///     <para>
+        ///         It must also not <em>bleed</em> toward the audio clock every frame, which is the subtler
+        ///         bug: between callbacks the reading is a constant from the previous callback, so bleeding
+        ///         toward it continuously drags the draw clock backwards for the whole plateau. The steady
+        ///         state is one that averages half a buffer behind the audio clock — visually the chart lags
+        ///         the song by ~25 ms on a 50 ms buffer, and by ~100 ms on a device that negotiated 200 ms,
+        ///         while judgment is still sample-exact. Correcting only on a fresh reading keeps the free-run
+        ///         period unbiased, leaving the draw clock at most about one callback behind instead of half a
+        ///         buffer.
+        ///     </para>
         /// </remarks>
-        static double Interpolate(double authoritative, double prevVisual, double frameDelta)
+        static double Interpolate(double authoritative, double prevVisual, double frameDelta, bool freshReading)
         {
             if (double.IsNaN(prevVisual))
-                return authoritative;
-
-            if (Math.Abs(authoritative - prevVisual) > MaxVisualDrift)
                 return authoritative;
 
             double frameStep = frameDelta > 0 ? frameDelta : 0;
             double next      = prevVisual + frameStep;
 
-            // Clamp the correction so an unusually long frame cannot overshoot past the audio clock.
-            next += (authoritative - next) * Math.Min(frameStep * DriftCorrectionRate, 1);
+            // Between callbacks the reading is stale by construction — it is the position as of the last
+            // callback, so the separation from it grows to a full buffer before the next one lands. There
+            // is nothing there to correct against, and treating that growth as drift would drag the clock
+            // back by 150 ms every plateau on a big-buffer device. Free-run and wait for news.
+            if (!freshReading)
+                return next;
 
-            return next;
+            // At a fresh reading the separation should be about zero, so a wide one is not the staircase:
+            // it is a seek or a restart, and it snaps.
+            if (Math.Abs(authoritative - next) > MaxVisualDrift)
+                return authoritative;
+
+            return next + (authoritative - next) * DriftCorrectionPerReading;
         }
 
         public static PlayerClockDecision Advance(in PlayerClockFrame f)
@@ -196,7 +214,11 @@ namespace JANOARG.Client.Behaviors.Player
                 {
                     PlaybackTime    = leadPlayback,
                     ChartTime       = leadChart,
-                    VisualTime      = Interpolate(leadChart, f.PrevVisualTime, f.FrameDelta),
+                    VisualTime      = Interpolate(
+                        leadChart,
+                        f.PrevVisualTime,
+                        f.FrameDelta,
+                        f.DspNow > f.LastDspTime),
                     RestartAudio    = false,
                     RestartSeekTime = 0,
                     SongEnded       = ended,
@@ -235,11 +257,16 @@ namespace JANOARG.Client.Behaviors.Player
 
             double chartTime = newPlayback + f.AudioOffset;
 
+            // The audio clock only advances once per mixer callback; every other frame reports the same
+            // position again. Only the callback frame carries news, so only that frame re-anchors the
+            // draw clock (see Interpolate).
+            bool freshReading = sampleUsable && Math.Abs(newPlayback - prevPlayback) > 1e-9;
+
             return new PlayerClockDecision
             {
                 PlaybackTime    = newPlayback,
                 ChartTime       = chartTime,
-                VisualTime      = Interpolate(chartTime, f.PrevVisualTime, f.FrameDelta),
+                VisualTime      = Interpolate(chartTime, f.PrevVisualTime, f.FrameDelta, freshReading),
                 RestartAudio    = restart,
                 RestartSeekTime = newPlayback,
                 SongEnded       = ended,
