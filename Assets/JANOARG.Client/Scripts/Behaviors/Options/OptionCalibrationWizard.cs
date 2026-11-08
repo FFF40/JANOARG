@@ -69,8 +69,28 @@ namespace JANOARG.Client.Behaviors.Options
 
         private bool _IsActive;
 
+        /// <summary>
+        ///     DSP time at which the loop was <em>requested</em> to start. Only used to know when it is worth
+        ///     looking for the real start; never used as the timeline anchor, because a request is not a fact.
+        /// </summary>
+        private double _ScheduledStartDSP;
+
+        /// <summary>
+        ///     DSP time at which chart time zero falls — the anchor every tap is measured against. Provisional
+        ///     (the schedule) until the loop is observed to be playing, then replaced by the observed start.
+        /// </summary>
         private double _SongStartDSP = 0.1f;
-        
+
+        /// <summary>Set while waiting for the scheduled loop to actually start producing samples.</summary>
+        private bool _AwaitingObservedStart;
+
+        /// <summary>
+        ///     Set once the loop has been handed to the audio system. Taps before that are dropped instead of
+        ///     being measured against the provisional anchor, which on a slow first load would record taps
+        ///     taken while nothing was playing as enormous offsets.
+        /// </summary>
+        private bool _LoopScheduled;
+
         private int    _LastTrialIndex;
         private int    _Samples;
         
@@ -91,27 +111,32 @@ namespace JANOARG.Client.Behaviors.Options
 
             double dspNow = AudioSettings.dspTime;
 
-            // Absolute, drift-free timeline
-            CurrentTime = (float)(dspNow - _SongStartDSP);
-
-            if (CurrentOptionInput is AudioOffsetOptionInput)
+            // Anchor to the start the loop was *observed* to have, not the one it was asked for.
+            // PlayScheduled is only a request: the clip could still be loading, or the audio thread could
+            // be busy, and the loop then begins late. Measuring against the requested start folds that
+            // delay into every tap and recommends an offset that is too large — which is the bulk of the
+            // "the wizard suggests a big offset right off the bat" complaint.
+            if (_AwaitingObservedStart &&
+                CalibrationLoopPlayer.isPlaying &&
+                dspNow >= _ScheduledStartDSP)
             {
-                float loopLength = 60f / CalibrationLoopBPM * 32f;
+                int samples = CalibrationLoopPlayer.timeSamples;
 
-                // Use AUDIO as truth, not your timeline
-                float audioTime =
-                    (float)CalibrationLoopPlayer.timeSamples /
-                    CalibrationLoopPlayer.clip.frequency;
-
-                float loopTime = audioTime % loopLength;
-
-                if (CurrentOptionInput is AudioOffsetOptionInput)
+                // 0 means the first mixer callback has not happened yet; the source is technically
+                // playing but has not produced anything, so there is no start to observe.
+                if (samples > 0 && CalibrationLoopPlayer.clip)
                 {
-                    Debug.Log(loopTime + "\n" + audioTime);
-                    // Intentionally no correction here
+                    _SongStartDSP = dspNow - (double)samples / CalibrationLoopPlayer.clip.frequency;
+                    _AwaitingObservedStart = false;
                 }
             }
-            else if (CurrentOptionInput is VisualOffsetOptionInput)
+
+            // Absolute, drift-free timeline, deliberately kept on DSP time rather than sample time: the
+            // loop is shorter than a calibration session, so sample time wraps every loop and trialIndex
+            // has to keep counting up across those wraps.
+            CurrentTime = (float)(dspNow - _SongStartDSP);
+
+            if (CurrentOptionInput is VisualOffsetOptionInput)
             {
                 float trialDuration = 60f / CalibrationLoopBPM * 4f;
 
@@ -219,10 +244,12 @@ namespace JANOARG.Client.Behaviors.Options
             yield return _CurrentAnim;
 
             // --- DSP anchor setup ---
-            double dspNow = AudioSettings.dspTime;
             double leadTime = 0.1; // safe scheduling margin
 
-            _SongStartDSP = dspNow + leadTime;
+            _ScheduledStartDSP     = AudioSettings.dspTime + leadTime;
+            _SongStartDSP          = _ScheduledStartDSP; // provisional, replaced once the loop is observed
+            _AwaitingObservedStart = false;
+            _LoopScheduled         = false;
 
             _IsActive = true;
 
@@ -230,8 +257,43 @@ namespace JANOARG.Client.Behaviors.Options
             {
                 CalibrationLoopPlayer.clip = CalibrationLoop;
 
-                // Schedule instead of immediate play
-                CalibrationLoopPlayer.PlayScheduled(_SongStartDSP);
+                // The loop does not preload (preloadAudioData is off in its .meta), and the wizard schedules
+                // it the moment it opens. PlayScheduled on a clip that is still loading starts it late — the
+                // exact delay the observed anchor above was added to stop blaming on the player.
+                if (CalibrationLoop.loadState == AudioDataLoadState.Unloaded)
+                    CalibrationLoop.LoadAudioData();
+
+                while (CalibrationLoop.loadState == AudioDataLoadState.Loading)
+                    yield return null;
+
+                if (CalibrationLoop.loadState != AudioDataLoadState.Loaded)
+                {
+                    Debug.LogWarning("Calibration loop could not be loaded; timing trials unavailable.");
+                    InfoLabel.text = "Could not load the calibration loop.";
+                    InfoLabel.gameObject.SetActive(true);
+                }
+                else
+                {
+                    // Re-anchor after the wait: on a slow load the schedule computed when the wizard opened
+                    // is already in the past by now.
+                    _ScheduledStartDSP = AudioSettings.dspTime + leadTime;
+                    _SongStartDSP      = _ScheduledStartDSP;
+
+                    // Stop before scheduling. PlayScheduled does not honour its schedule on a paused source —
+                    // it resumes more or less immediately — and HideWizard leaves this source paused, so a
+                    // second visit would restart the loop at a random phase and move every trial boundary.
+                    CalibrationLoopPlayer.Stop();
+                    CalibrationLoopPlayer.time = 0;
+                    CalibrationLoopPlayer.PlayScheduled(_ScheduledStartDSP);
+
+                    _AwaitingObservedStart = true;
+                    _LoopScheduled         = true;
+                }
+            }
+            else
+            {
+                // The visual wizard runs off the clock alone and has no audio to wait for.
+                _LoopScheduled = true;
             }
 
             _CurrentAnim = null;
@@ -241,6 +303,7 @@ namespace JANOARG.Client.Behaviors.Options
         public void HideWizard()
         {
             _IsActive = false;
+            _AwaitingObservedStart = false;
             EnhancedTouchSupport.Disable();
             InputField.onEndEdit.RemoveAllListeners();
 
@@ -289,8 +352,10 @@ namespace JANOARG.Client.Behaviors.Options
 
             Touch touch = Touch.activeTouches[0];
 
-            float trialTime = (float)touch.startTime - Time.realtimeSinceStartup + CurrentTime;
+            if (!_LoopScheduled)
+                return;
 
+            float trialTime = (float)touch.startTime - Time.realtimeSinceStartup + CurrentTime;
             if (CurrentOptionInput is AudioOffsetOptionInput)
                 trialTime += SyncOffset;
             else
@@ -298,9 +363,10 @@ namespace JANOARG.Client.Behaviors.Options
 
             float trialDuration = 60 / CalibrationLoopBPM * 4;
             int trialIndex = Mathf.FloorToInt(trialTime / trialDuration);
-            Debug.Log(trialIndex + " " + trialTime + " " + trialDuration);
 
-            if (_LastTrialIndex == trialIndex)
+            // Not just ==: re-anchoring to the observed start can pull CurrentTime backwards by the start
+            // delay, which would otherwise let a trial that was already sampled be sampled again.
+            if (trialIndex <= _LastTrialIndex)
                 return;
 
             _LastTrialIndex = trialIndex;
