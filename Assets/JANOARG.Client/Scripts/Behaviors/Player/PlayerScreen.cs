@@ -1121,12 +1121,19 @@ namespace JANOARG.Client.Behaviors.Player
         /// </summary>
         public void ScheduleLeadIn()
         {
-            // Idk why but songs are starting 3/4 of a second later than they's supposed to be
-            // so this will be here as a temporary hack before I figure out what is going on
-            // Lead-in runs for as long as the origin says, less the 0.75 fudge that is currently load
-            // bearing. Derived from CurrentTime rather than a literal so the countdown, the chart clock
-            // and the audio schedule all trace back to the same origin.
-            _SongStartDSP = AudioSettings.dspTime + Math.Max(-CurrentTime - 0.75, 0);
+            // The lead-in runs until the audio position reaches zero, because that is the moment the chart
+            // clock hands over from the countdown to the audio. Measured from the *playback* position, not
+            // from CurrentTime: chart time carries the player's AudioOffset, so deriving the lead-in from it
+            // folds that offset into the countdown — a pre-song pause then resumes at the same chart time
+            // but with a different remaining lead-in, and chart time jumps by the offset on every resume.
+            // Derived rather than a literal, so the countdown, the chart clock and the audio schedule all
+            // trace back to the same origin.
+            //
+            // There used to be a load-bearing -0.75 here, shortening the countdown because "songs are
+            // starting 3/4 of a second later than they're supposed to be". That predates PlayerClock: the
+            // schedule and the chart zero now move together, so the constant could only ever shorten the
+            // pre-roll, never fix a desync. The pre-roll is ChartOrigin seconds again.
+            _SongStartDSP = AudioSettings.dspTime + Math.Max(-PlaybackTime, 0);
             ScheduleMusic(_SongStartDSP, 0);
             _LastDSPTime = AudioSettings.dspTime;
         }
